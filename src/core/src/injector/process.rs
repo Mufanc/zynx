@@ -45,7 +45,7 @@ pub fn terminate(pid: Pid) -> anyhow::Result<()> {
     }
 }
 
-pub fn spin_wait(pid: Pid) -> anyhow::Result<()> {
+pub fn spin_wait_stop(pid: Pid) -> anyhow::Result<()> {
     let mut count = 0;
     let sleep_duration = Duration::from_millis(10);
 

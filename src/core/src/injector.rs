@@ -3,7 +3,7 @@ use crate::config::ZynxConfigs;
 use crate::daemon;
 use crate::injector::context::ZynxContext;
 use crate::monitor::{self, Message, Monitor};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use app::zygote::ZYGOTE_NAME;
 use app::zygote::ZygoteTracer;
 use log::{error, info};
@@ -25,7 +25,11 @@ mod process;
 pub static PAGE_SIZE: Lazy<usize> =
     Lazy::new(|| unistd::sysconf(SysconfVar::PAGE_SIZE).unwrap().unwrap() as _);
 
-fn handle_event(context: &Arc<ZynxContext>, event: &Message) -> Result<()> {
+fn handle_event(
+    context: &Arc<ZynxContext>,
+    tracer: &mut Option<ZygoteTracer>,
+    event: &Message,
+) -> Result<()> {
     match event {
         Message::PathMatches(pid, path) => {
             // Todo:
@@ -33,12 +37,14 @@ fn handle_event(context: &Arc<ZynxContext>, event: &Message) -> Result<()> {
         }
         Message::NameMatches(pid, name) => {
             if name == ZYGOTE_NAME {
-                process::spin_wait(*pid)?;
+                process::spin_wait_stop(*pid)?;
 
                 let args = Process::new(pid.as_raw())?.cmdline()?;
 
                 if args.iter().any(|arg| arg == "--start-system-server") {
-                    return ZygoteTracer::create(context.clone(), *pid);
+                    *tracer = Some(ZygoteTracer::create(context.clone(), *pid)?);
+
+                    return Ok(());
                 }
 
                 info!("found `{ZYGOTE_NAME}` without system server argument: {pid} -> {args:?}")
@@ -47,8 +53,18 @@ fn handle_event(context: &Arc<ZynxContext>, event: &Message) -> Result<()> {
             // Todo:
             Ok(())
         }
-        Message::ZygoteFork(pid) => ZygoteTracer::on_fork(*pid),
-        Message::ZygoteCrashed(_pid) => ZygoteTracer::reset(),
+        Message::ZygoteFork(pid) => {
+            tracer
+                .as_ref()
+                .context("zygote tracer not initialized")?
+                .on_fork(*pid);
+
+            Ok(())
+        }
+        Message::ZygoteCrashed(_pid) => {
+            tracer.take();
+            Ok(())
+        }
     }
 }
 
@@ -65,9 +81,10 @@ pub async fn run(config: ZynxConfigs) -> Result<()> {
     daemon::notify_started();
 
     let monitor = Monitor::instance();
+    let mut tracer = None;
 
     while let Some(event) = monitor.recv_msg().await {
-        if let Err(err) = handle_event(&context, &event) {
+        if let Err(err) = handle_event(&context, &mut tracer, &event) {
             error!("error while handling event {event:?}: {err:?}");
         }
     }
@@ -96,8 +113,7 @@ pub async fn attach_zygote(pid: i32, config: ZynxConfigs) -> Result<()> {
 
     Monitor::init(monitor_config)?;
 
-    ZygoteTracer::create_attach(context.clone(), pid)?;
-
+    let mut tracer = Some(ZygoteTracer::create_attach(context.clone(), pid)?);
     let monitor = Monitor::instance();
 
     while let Some(event) = monitor.recv_msg().await {
@@ -107,7 +123,7 @@ pub async fn attach_zygote(pid: i32, config: ZynxConfigs) -> Result<()> {
                 return Ok(());
             }
             _ => {
-                if let Err(err) = handle_event(&context, &event) {
+                if let Err(err) = handle_event(&context, &mut tracer, &event) {
                     error!("error while handling event {event:?}: {err:?}");
                 }
             }

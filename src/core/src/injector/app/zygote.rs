@@ -8,8 +8,6 @@ use nix::fcntl;
 use nix::sys::signal;
 use nix::sys::signal::Signal;
 use nix::unistd::Pid;
-use once_cell::sync::Lazy;
-use parking_lot::RwLock;
 use procfs::process::{MMPermissions, MMapPath, MemoryMap, MemoryMaps, Process};
 use ptrace_kit::RemoteAddress;
 use scopeguard::defer;
@@ -18,8 +16,6 @@ use std::time::Instant;
 use tokio::task;
 
 pub const ZYGOTE_NAME: &str = "zygote64";
-
-static ZYGOTE_TRACER: Lazy<RwLock<Option<ZygoteTracer>>> = Lazy::new(Default::default);
 
 #[derive(Clone)]
 pub struct ZygoteMaps(Arc<MemoryMaps>);
@@ -79,7 +75,7 @@ pub struct ZygoteTracer {
 }
 
 impl ZygoteTracer {
-    pub fn create(context: Arc<ZynxContext>, pid: Pid) -> Result<()> {
+    pub fn create(context: Arc<ZynxContext>, pid: Pid) -> Result<Self> {
         info!("found zygote process: {pid}");
 
         defer! {
@@ -87,8 +83,6 @@ impl ZygoteTracer {
                 error!("failed to resume zygote {pid}: {error}");
             }
         }
-
-        Monitor::instance().attach_zygote(pid.as_raw())?;
 
         let maps = ZygoteMaps::parse(pid)?;
         let library_base = maps
@@ -110,19 +104,17 @@ impl ZygoteTracer {
 
         info!("SpecializeCommon vma: {sc_vma:?}, addr: {sc_addr}");
 
-        let mut tracer = ZYGOTE_TRACER.write();
+        Monitor::instance().attach_zygote(pid.as_raw())?;
 
-        tracer.replace(Self {
+        Ok(Self {
             context,
             specialize_fn: sc_addr,
             maps,
-        });
-
-        Ok(())
+        })
     }
 
     #[cfg(feature = "standalone")]
-    pub fn create_attach(context: Arc<ZynxContext>, pid: Pid) -> Result<()> {
+    pub fn create_attach(context: Arc<ZynxContext>, pid: Pid) -> Result<Self> {
         info!("attaching to running zygote process: {pid}");
 
         // stop zygote to prevent state changes during maps parsing
@@ -134,8 +126,6 @@ impl ZygoteTracer {
             }
         }
 
-        Monitor::instance().attach_zygote(pid.as_raw())?;
-
         let maps = ZygoteMaps::parse(pid)?;
         let library_base = maps
             .find_library_base(context.specialize_abi.lib)
@@ -156,31 +146,19 @@ impl ZygoteTracer {
 
         info!("SpecializeCommon vma: {sc_vma:?}, addr: {sc_addr}");
 
-        let mut tracer = ZYGOTE_TRACER.write();
+        Monitor::instance().attach_zygote(pid.as_raw())?;
 
-        tracer.replace(Self {
+        Ok(Self {
             context,
             specialize_fn: sc_addr,
             maps,
-        });
-
-        Ok(())
+        })
     }
 
-    pub fn reset() -> Result<()> {
-        ZYGOTE_TRACER.write().take();
-        Ok(())
-    }
-
-    pub fn on_fork(pid: Pid) -> Result<()> {
-        let lock = ZYGOTE_TRACER.read();
-        let tracer = lock.as_ref().context("zygote tracer not initialized")?;
-
-        let specialize_fn = tracer.specialize_fn;
-        let maps = tracer.maps.clone();
-        let context = tracer.context.clone();
-
-        drop(lock);
+    pub fn on_fork(&self, pid: Pid) {
+        let specialize_fn = self.specialize_fn;
+        let maps = self.maps.clone();
+        let context = self.context.clone();
 
         task::spawn_blocking(move || {
             let start = Instant::now();
@@ -199,7 +177,5 @@ impl ZygoteTracer {
 
             debug!("embryo {pid} check/injection completed in {elapsed:.2?}");
         });
-
-        Ok(())
     }
 }
