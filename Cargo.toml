@@ -10,6 +10,7 @@ version = "1.0.0"
 [workspace.dependencies]
 android_logger = "0.15"
 anyhow = "1"
+arc-swap = "1.9"
 async-trait = "0.1"
 aya = { git = "https://github.com/aya-rs/aya" }
 aya-build = { git = "https://github.com/aya-rs/aya" }

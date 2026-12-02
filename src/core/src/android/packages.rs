@@ -1,12 +1,12 @@
 use crate::android::PER_USER_RANGE;
 use crate::android::inotify::AsyncInotify;
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use log::{debug, error, info, warn};
 use nix::unistd::{Gid, Uid};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, EventKindMask};
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -77,7 +77,7 @@ pub fn parse_package_list() -> Result<Vec<PackageInfo>> {
 }
 
 pub struct PackageInfoService {
-    data: Arc<RwLock<HashMap<u32, Arc<[PackageInfo]>>>>,
+    data: Arc<ArcSwap<HashMap<u32, Arc<[PackageInfo]>>>>,
     _watch_task: JoinHandle<()>,
 }
 
@@ -95,7 +95,7 @@ impl PackageInfoService {
             "/data/system",
             EventKindMask::CREATE | EventKindMask::MODIFY_NAME,
         )?;
-        let data = Arc::new(RwLock::new(map));
+        let data = Arc::new(ArcSwap::from_pointee(map));
         let data_clone = data.clone();
 
         let watch_task = task::spawn(async move {
@@ -112,7 +112,7 @@ impl PackageInfoService {
 
     pub fn query(&self, uid: Uid) -> Option<Arc<[PackageInfo]>> {
         let app_id = uid.as_raw() % PER_USER_RANGE;
-        self.data.read().get(&app_id).cloned()
+        self.data.load().get(&app_id).cloned()
     }
 
     fn build_map(packages: Vec<PackageInfo>) -> HashMap<u32, Arc<[PackageInfo]>> {
@@ -129,7 +129,7 @@ impl PackageInfoService {
 
     async fn watch_loop(
         mut inotify: AsyncInotify,
-        data: Arc<RwLock<HashMap<u32, Arc<[PackageInfo]>>>>,
+        data: Arc<ArcSwap<HashMap<u32, Arc<[PackageInfo]>>>>,
     ) -> Result<()> {
         loop {
             let event = inotify.wait().await?;
@@ -143,16 +143,13 @@ impl PackageInfoService {
         }
     }
 
-    fn reload_packages(data: &RwLock<HashMap<u32, Arc<[PackageInfo]>>>) {
+    fn reload_packages(data: &ArcSwap<HashMap<u32, Arc<[PackageInfo]>>>) {
         match parse_package_list() {
             Ok(packages) => {
                 let new_map = Self::build_map(packages);
                 let count: usize = new_map.values().map(|v| v.len()).sum();
 
-                let mut data = data.write();
-
-                *data = new_map;
-                drop(data);
+                data.store(Arc::new(new_map));
 
                 info!("reloaded {count} packages from packages.list");
             }
@@ -170,7 +167,7 @@ mod tests {
     #[tokio::test]
     async fn query_uses_app_id_and_owns_snapshot() {
         let app_id = 10_123;
-        let data = Arc::new(RwLock::new(PackageInfoService::build_map(vec![
+        let data = Arc::new(ArcSwap::from_pointee(PackageInfoService::build_map(vec![
             PackageInfo {
                 name: "com.example".into(),
                 app_id,
@@ -186,8 +183,9 @@ mod tests {
         };
 
         let snapshot = service.query(Uid::from_raw(1_010_123)).unwrap();
-        service.data.write().clear();
+        service.data.store(Arc::new(HashMap::new()));
 
+        assert!(service.query(Uid::from_raw(1_010_123)).is_none());
         assert_eq!(snapshot[0].name, "com.example");
     }
 }

@@ -11,6 +11,7 @@ zygisk = ["zynx-bridge/zygisk"]
 [dependencies]
 android_logger = { workspace = true }
 anyhow = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 aya = { workspace = true }
 aya-log = { workspace = true }

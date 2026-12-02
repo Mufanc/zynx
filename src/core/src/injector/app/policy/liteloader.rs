@@ -2,11 +2,11 @@ use crate::android::inotify::AsyncInotify;
 use crate::injector::app::policy::{Action, PolicyDecision, PolicyProvider, ProcessInfo};
 use crate::misc::create_sealed_memfd;
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use notify::EventKindMask;
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
 use regex_lite::Regex;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -30,7 +30,7 @@ static LITE_LIBRARY_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(.+)@(.+)\.(so|dex)$").unwrap());
 
 type Libraries = HashMap<String, Vec<CachedLibraryEntry>>;
-type LibrariesArcLocked = Arc<RwLock<Libraries>>;
+type SharedLibraries = Arc<ArcSwap<Libraries>>;
 
 #[derive(Clone)]
 struct CachedLibraryEntry {
@@ -123,16 +123,16 @@ fn reload_libs(prev_libs: &Libraries) -> Result<Libraries> {
 
 #[derive(Default)]
 pub struct LiteLoaderPolicyProvider {
-    libs: LibrariesArcLocked,
+    libs: SharedLibraries,
 }
 
 impl LiteLoaderPolicyProvider {
-    fn reload_libs(libs: LibrariesArcLocked) {
-        let prev_libs = libs.read().clone();
+    fn reload_libs(libs: SharedLibraries) {
+        let prev_libs = libs.load_full();
 
         match reload_libs(&prev_libs) {
             Ok(map) => {
-                *libs.write() = map;
+                libs.store(Arc::new(map));
             }
             Err(err) => {
                 warn!("failed to reload library list: {err:?}, keeping old data");
@@ -140,7 +140,7 @@ impl LiteLoaderPolicyProvider {
         }
     }
 
-    async fn watch_loop(mut inotify: AsyncInotify, libs: LibrariesArcLocked) -> Result<()> {
+    async fn watch_loop(mut inotify: AsyncInotify, libs: SharedLibraries) -> Result<()> {
         const DEBOUNCE: Duration = Duration::from_millis(200);
 
         loop {
@@ -201,7 +201,7 @@ impl PolicyProvider for LiteLoaderPolicyProvider {
     }
 
     async fn check(&self, args: &ProcessInfo) -> PolicyDecision {
-        let libs = self.libs.read();
+        let libs = self.libs.load();
         let inject_libs = args
             .package_info
             .as_deref()
@@ -232,5 +232,63 @@ impl PolicyProvider for LiteLoaderPolicyProvider {
         }
 
         PolicyDecision::Deny
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::android::packages::PackageInfo;
+    use nix::unistd::{Gid, Uid};
+
+    #[tokio::test]
+    async fn check_owns_fd_across_snapshot_replacement() {
+        let (fd, _write_fd) = nix::unistd::pipe().unwrap();
+        let fd = Arc::new(fd);
+        let weak_fd = Arc::downgrade(&fd);
+        let libs = Libraries::from([(
+            "com.example".into(),
+            vec![CachedLibraryEntry {
+                mtime: SystemTime::UNIX_EPOCH,
+                path: "com.example@native.so".into(),
+                fd,
+                kind: LibraryKind::Native,
+            }],
+        )]);
+        let provider = LiteLoaderPolicyProvider {
+            libs: Arc::new(ArcSwap::from_pointee(libs)),
+        };
+        let process = ProcessInfo {
+            uid: Uid::from_raw(10_123),
+            gid: Gid::from_raw(10_123),
+            is_system_server: false,
+            is_child_zygote: false,
+            package_info: Some(Arc::from([PackageInfo {
+                name: "com.example".into(),
+                app_id: 10_123,
+                debuggable: false,
+                data_dir: "/data/user/0/com.example".into(),
+                seinfo: "default".into(),
+                gids: Vec::new(),
+            }])),
+            nice_name: None,
+            app_data_dir: None,
+        };
+        let snapshot = provider.libs.load_full();
+        let PolicyDecision::Allow(actions) = provider.check(&process).await else {
+            panic!("expected native library action");
+        };
+
+        provider.libs.store(Arc::new(Libraries::new()));
+
+        assert!(matches!(
+            provider.check(&process).await,
+            PolicyDecision::Deny
+        ));
+        assert!(snapshot.contains_key("com.example"));
+        drop(snapshot);
+        assert!(weak_fd.upgrade().is_some());
+        drop(actions);
+        assert!(weak_fd.upgrade().is_none());
     }
 }
