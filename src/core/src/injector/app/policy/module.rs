@@ -20,7 +20,7 @@ use rule::{InjectionRule, LibraryKind, ModuleManifest};
 
 const MANIFEST_FILE: &str = "zynx.toml";
 
-pub(super) struct LoadedModule {
+pub(super) struct PreparedModule {
     manifest: ModuleManifest,
     actions: HashMap<PathBuf, Action>,
     #[cfg(feature = "zygisk")]
@@ -29,7 +29,7 @@ pub(super) struct LoadedModule {
 
 #[derive(Default)]
 pub(super) struct ModulePolicyProvider {
-    modules: Arc<OnceLock<Vec<LoadedModule>>>,
+    modules: Arc<OnceLock<Vec<PreparedModule>>>,
     zygisk_enabled: bool,
 }
 
@@ -44,7 +44,7 @@ impl LibraryKind {
     }
 }
 
-impl LoadedModule {
+impl PreparedModule {
     fn load(module_id: &str, module_dir: &Path, zygisk_enabled: bool) -> anyhow::Result<Self> {
         let module_dir = rustix::fs::open(
             module_dir,
@@ -210,7 +210,7 @@ impl ModulePolicyProvider {
         super::zygisk::ZygiskPolicyProvider::new(self.modules.clone())
     }
 
-    fn scan_modules(modules_dir: &Path, zygisk_enabled: bool) -> anyhow::Result<Vec<LoadedModule>> {
+    fn scan_modules(modules_dir: &Path, zygisk_enabled: bool) -> anyhow::Result<Vec<PreparedModule>> {
         if !modules_dir.exists() {
             return Ok(Vec::new());
         }
@@ -232,7 +232,7 @@ impl ModulePolicyProvider {
                 continue;
             }
 
-            match LoadedModule::load(module_id, &module_dir, zygisk_enabled) {
+            match PreparedModule::load(module_id, &module_dir, zygisk_enabled) {
                 Ok(module) => {
                     info!("loaded module: {module_id}");
                     modules.push(module);
@@ -305,11 +305,11 @@ mod tests {
             path = "/vendor/bin/example-service"
         "#;
         std::fs::write(directory.join(MANIFEST_FILE), manifest).unwrap();
-        let module = LoadedModule::load("test", &directory, false).unwrap();
+        let module = PreparedModule::load("test", &directory, false).unwrap();
         assert_eq!(module.actions.len(), 2);
         assert_eq!(module.manifest.rules.len(), 4);
         std::fs::remove_file(directory.join("second.so")).unwrap();
-        assert!(LoadedModule::load("test", &directory, false).is_err());
+        assert!(PreparedModule::load("test", &directory, false).is_err());
     }
 
     #[tokio::test]
@@ -358,7 +358,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let module = LoadedModule::load("example", &directory, false).unwrap();
+        let module = PreparedModule::load("example", &directory, false).unwrap();
         assert_eq!(module.actions.len(), 2);
         let java_fd = module.actions[Path::new("main.dex")].fd.as_ref().unwrap();
         let mut contents = Vec::new();
@@ -438,12 +438,12 @@ mod tests {
             ),
         )
         .unwrap();
-        let disabled = LoadedModule::load("example", &directory, false).unwrap();
+        let disabled = PreparedModule::load("example", &directory, false).unwrap();
         assert!(disabled.zygisk_action.is_none());
         assert_eq!(disabled.actions.len(), 1);
-        assert!(LoadedModule::load("example", &directory, true).is_err());
+        assert!(PreparedModule::load("example", &directory, true).is_err());
         std::fs::write(directory.join("zygisk/arm64-v8a.so"), b"zygisk").unwrap();
-        let module = LoadedModule::load("example", &directory, true).unwrap();
+        let module = PreparedModule::load("example", &directory, true).unwrap();
         let provider = ModulePolicyProvider::new(true);
         assert!(provider.modules.set(vec![module]).is_ok());
         let zygisk = provider.zygisk_provider();
@@ -490,7 +490,7 @@ mod tests {
         assert!(
             provider
                 .modules
-                .set(vec![LoadedModule {
+                .set(vec![PreparedModule {
                     manifest,
                     actions,
                     #[cfg(feature = "zygisk")]

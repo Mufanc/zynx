@@ -1,15 +1,15 @@
-use super::module::LoadedModule;
+use super::module::PreparedModule;
 use super::{PolicyDecision, PolicyProvider, ProcessInfo};
 use async_trait::async_trait;
 use log::warn;
 use std::sync::{Arc, OnceLock};
 
 pub(super) struct ZygiskPolicyProvider {
-    modules: Arc<OnceLock<Vec<LoadedModule>>>,
+    modules: Arc<OnceLock<Vec<PreparedModule>>>,
 }
 
 impl ZygiskPolicyProvider {
-    pub(super) fn new(modules: Arc<OnceLock<Vec<LoadedModule>>>) -> Self {
+    pub(super) fn new(modules: Arc<OnceLock<Vec<PreparedModule>>>) -> Self {
         Self { modules }
     }
 }
