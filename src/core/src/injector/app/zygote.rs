@@ -13,7 +13,7 @@ use ptrace_kit::RemoteAddress;
 use scopeguard::defer;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::task;
+use tokio::task::JoinSet;
 
 pub const ZYGOTE_NAME: &str = "zygote64";
 
@@ -67,6 +67,13 @@ impl ZygoteMaps {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Debug)]
+pub struct InjectionFailure {
+    pub pid: Pid,
+    pub at: Instant,
+    pub error: anyhow::Error,
+}
 
 pub struct ZygoteTracer {
     context: Arc<ZynxContext>,
@@ -155,27 +162,35 @@ impl ZygoteTracer {
         })
     }
 
-    pub fn on_fork(&self, pid: Pid) {
+    pub fn on_fork(&self, pid: Pid, injections: &mut JoinSet<Result<(), InjectionFailure>>) {
         let specialize_fn = self.specialize_fn;
         let maps = self.maps.clone();
         let context = self.context.clone();
 
-        task::spawn_blocking(move || {
+        injections.spawn_blocking(move || {
             let start = Instant::now();
 
-            if let Err(error) = EmbryoInjector::new(context, pid, maps, specialize_fn)
+            let result = EmbryoInjector::new(context, pid, maps, specialize_fn)
                 .and_then(EmbryoInjector::start)
-            {
-                error!("embryo {pid} injection failed: {error:#}; terminating process");
+                .map_err(|error| {
+                    let failure = InjectionFailure {
+                        pid,
+                        at: Instant::now(),
+                        error,
+                    };
 
-                if let Err(error) = process::terminate(pid) {
-                    error!("failed to terminate embryo {pid}: {error:#}");
-                }
-            }
+                    if let Err(error) = process::terminate(pid) {
+                        error!("failed to terminate embryo {pid}: {error:#}");
+                    }
+
+                    failure
+                });
 
             let elapsed = start.elapsed();
 
             debug!("embryo {pid} check/injection completed in {elapsed:.2?}");
+
+            result
         });
     }
 }

@@ -22,6 +22,8 @@ zynx --bridge /path/to/libzynx_bridge.so daemon --wait-bpfloader
 
 Runtime `--features` accepts colon-separated names: `debugger`, `liteloader`, and `zygisk` when compiled in. These capabilities are disabled by default. Standalone and Zygisk build features are mutually exclusive.
 
+Zynx shuts down after three zygote restarts within five minutes, or injection failures for five distinct embryo PIDs within two minutes. The first zygote start and normal filter rejections do not count. Shutdown detaches the monitor, releases queued targets, and waits for in-flight injection tasks to finish. The trigger is recorded in the log.
+
 ## Module Configuration
 
 Module builds read `zynx.toml` from module directories alongside the Zynx module. At startup, they scan the parent of `MODDIR`, skip directories with a `disable` marker, and cache configuration and libraries.

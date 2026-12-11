@@ -28,7 +28,7 @@ pub struct Config {
 pub struct Monitor {
     channel: AsyncMutex<AsyncFd<RingBuf<MapData>>>,
     zygote_info: Mutex<Array<MapData, i32>>,
-    _ebpf: Ebpf,
+    ebpf: Mutex<Option<Ebpf>>,
 }
 
 #[derive(Debug)]
@@ -66,6 +66,14 @@ where
     ebpf.take_map(name)
         .context(format!("failed to take map: {name}"))
         .and_then(|map| map.try_into().map_err(Into::into))
+}
+
+fn decode_message(data: &[u8]) -> Result<Message> {
+    let buffer: [u8; size_of::<EbpfMessage>()] =
+        data.try_into().context("invalid eBPF message size")?;
+    let message: EbpfMessage = unsafe { mem::transmute(buffer) };
+
+    Ok(message.into())
 }
 
 impl Monitor {
@@ -136,7 +144,7 @@ impl Monitor {
         Ok(Self {
             channel: AsyncMutex::new(channel),
             zygote_info: Mutex::new(zygote_info),
-            _ebpf: ebpf,
+            ebpf: Mutex::new(Some(ebpf)),
         })
     }
 
@@ -152,14 +160,27 @@ impl Monitor {
                 continue;
             }
 
-            let buffer: [u8; size_of::<EbpfMessage>()] = (*entry.unwrap())
-                .try_into()
-                .inspect_err(|err| error!("failed to parse channel message: {err:?}"))
-                .ok()?;
-            let message: EbpfMessage = unsafe { mem::transmute(buffer) };
-
-            break Some(message.into());
+            break decode_message(&entry.unwrap())
+                .inspect_err(|error| error!("failed to parse channel message: {error:#}"))
+                .ok();
         }
+    }
+
+    pub async fn stop(&self) -> Vec<Message> {
+        // Detach the producers before draining targets that they have stopped.
+        drop(self.ebpf.lock().take());
+
+        let mut channel = self.channel.lock().await;
+        let mut messages = Vec::new();
+
+        while let Some(entry) = channel.get_mut().next() {
+            match decode_message(&entry) {
+                Ok(message) => messages.push(message),
+                Err(error) => error!("failed to parse channel message: {error:#}"),
+            }
+        }
+
+        messages
     }
 
     pub fn attach_zygote(&self, pid: i32) -> Result<()> {
