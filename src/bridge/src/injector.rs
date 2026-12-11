@@ -28,7 +28,7 @@ enum PreparedAction {
 
 impl PreparedAction {
     fn parse(action: Action) -> Result<Self> {
-        let data: ActionData = wincode::deserialize(&action.data)?;
+        let data: ActionData = action.decode_data()?;
 
         match data {
             ActionData::EnableDebugger => {

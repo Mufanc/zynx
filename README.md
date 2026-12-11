@@ -52,6 +52,21 @@ type = "static"
 process_name_matches = '^com\.example\.app:worker$'
 ```
 
+Zygote injection supports `type = "native"` (the default) for shared libraries and `type = "java"` for raw DEX files:
+
+```toml
+[[inject]]
+source = "zygote"
+type = "java"
+library = "dex/main.dex"
+
+[inject.filter]
+type = "static"
+packages = ["com.example.app"]
+```
+
+Java injection calls `xyz.mufanc.zynx.Main.main(String[] args)` with an empty array after specialization. The DEX class loader uses the system class loader as its parent; application initialization has not completed at this point. Init injection loads native libraries and has no loading type field.
+
 Every rule requires a typed `filter`. Static filters require at least one condition and combine conditions with AND. Matching rules load libraries in rule order, once per module-relative path per process. Library paths must stay beneath the module directory. Invalid configuration or an unreadable required library causes the module to be skipped.
 
 ### Static Conditions

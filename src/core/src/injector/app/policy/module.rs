@@ -16,14 +16,13 @@ mod manifest;
 mod numeric_set;
 mod rule;
 
-use rule::{InjectionRule, ModuleManifest};
+use rule::{InjectionRule, LibraryKind, ModuleManifest};
 
 const MANIFEST_FILE: &str = "zynx.toml";
 
 pub(super) struct LoadedModule {
     manifest: ModuleManifest,
-    libraries: HashMap<PathBuf, Arc<OwnedFd>>,
-    data: Vec<u8>,
+    actions: HashMap<PathBuf, Action>,
     #[cfg(feature = "zygisk")]
     zygisk_action: Option<Action>,
 }
@@ -32,6 +31,17 @@ pub(super) struct LoadedModule {
 pub(super) struct ModulePolicyProvider {
     modules: Arc<OnceLock<Vec<LoadedModule>>>,
     zygisk_enabled: bool,
+}
+
+impl LibraryKind {
+    fn action(self, name: &str, fd: Arc<OwnedFd>) -> anyhow::Result<Action> {
+        let name = name.to_string();
+        let data = match self {
+            Self::Native => ActionData::LoadNative { name },
+            Self::Java => ActionData::LoadJava { name },
+        };
+        Action::new(Some(fd), data)
+    }
 }
 
 impl LoadedModule {
@@ -47,31 +57,34 @@ impl LoadedModule {
             .read_to_string(&mut manifest_text)?;
 
         let manifest = ModuleManifest::parse(&manifest_text).context("invalid manifest")?;
-        let mut libraries = HashMap::new();
+        let mut actions = HashMap::new();
 
         for rule in &manifest.rules {
-            if matches!(rule, InjectionRule::Init { .. }) {
+            let InjectionRule::Zygote { library, kind, .. } = rule else {
                 warn!(
                     "module {module_id}: init injection is not implemented, skipping {}",
                     rule.library().display()
                 );
                 continue;
-            }
+            };
 
-            if libraries.contains_key(rule.library()) {
+            if actions.contains_key(library) {
                 continue;
             }
 
-            let mut library = Vec::new();
+            let mut contents = Vec::new();
 
-            misc::open_file_beneath(&module_dir, rule.library())?
-                .read_to_end(&mut library)
-                .with_context(|| format!("failed to read library: {}", rule.library().display()))?;
+            misc::open_file_beneath(&module_dir, library)?
+                .read_to_end(&mut contents)
+                .with_context(|| format!("failed to read library: {}", library.display()))?;
 
-            let name = format!("zynx::{module_id}");
-            let fd = misc::create_sealed_memfd(&name, &library)?;
+            let fd = Arc::new(misc::create_sealed_memfd(
+                &format!("zynx::{module_id}"),
+                &contents,
+            )?);
 
-            libraries.insert(rule.library().clone(), Arc::new(fd));
+            let name = format!("{module_id}::{}", library.display());
+            actions.insert(library.clone(), kind.action(&name, fd)?);
         }
 
         #[cfg(feature = "zygisk")]
@@ -94,14 +107,9 @@ impl LoadedModule {
         #[cfg(not(feature = "zygisk"))]
         let _ = zygisk_enabled;
 
-        let data = wincode::serialize(&ActionData::LoadNative {
-            name: module_id.to_string(),
-        })?;
-
         Ok(Self {
             manifest,
-            libraries,
-            data,
+            actions,
             #[cfg(feature = "zygisk")]
             zygisk_action,
         })
@@ -150,7 +158,10 @@ impl PolicyProvider for ModulePolicyProvider {
             let mut matched = HashSet::new();
 
             for rule in &module.manifest.rules {
-                let InjectionRule::Zygote { library, filter } = rule else {
+                let InjectionRule::Zygote {
+                    library, filter, ..
+                } = rule
+                else {
                     continue;
                 };
 
@@ -162,7 +173,7 @@ impl PolicyProvider for ModulePolicyProvider {
                     Ok(allowed) => allowed,
                     Err(error) => {
                         warn!(
-                            "native library {}: filter check failed: {error:#}",
+                            "library {}: filter check failed: {error:#}",
                             library.display()
                         );
                         false
@@ -174,10 +185,7 @@ impl PolicyProvider for ModulePolicyProvider {
                 }
 
                 matched.insert(library);
-                actions.push(Action {
-                    fd: Some(module.libraries[library].clone()),
-                    data: module.data.clone(),
-                });
+                actions.push(module.actions[library].clone());
             }
         }
 
@@ -298,10 +306,83 @@ mod tests {
         "#;
         std::fs::write(directory.join(MANIFEST_FILE), manifest).unwrap();
         let module = LoadedModule::load("test", &directory, false).unwrap();
-        assert_eq!(module.libraries.len(), 2);
+        assert_eq!(module.actions.len(), 2);
         assert_eq!(module.manifest.rules.len(), 4);
         std::fs::remove_file(directory.join("second.so")).unwrap();
         assert!(LoadedModule::load("test", &directory, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn loads_native_and_java_actions_with_independent_filters_and_deduplication() {
+        let directory = env::temp_dir().join(format!("zynx-java-module-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        scopeguard::defer! { std::fs::remove_dir_all(&directory).unwrap(); }
+        std::fs::write(directory.join("main.so"), b"native").unwrap();
+        std::fs::write(directory.join("main.dex"), b"dex contents").unwrap();
+        std::fs::write(
+            directory.join(MANIFEST_FILE),
+            r#"
+            manifest_version = 2
+
+            [[inject]]
+            source = "zygote"
+            library = "main.so"
+            [inject.filter]
+            type = "static"
+            process_name = "com.example"
+
+            [[inject]]
+            source = "zygote"
+            type = "java"
+            library = "main.dex"
+            [inject.filter]
+            type = "static"
+            process_name = "com.other"
+
+            [[inject]]
+            source = "zygote"
+            type = "java"
+            library = "./main.dex"
+            [inject.filter]
+            type = "static"
+            process_name = "com.example"
+
+            [[inject]]
+            source = "zygote"
+            type = "java"
+            library = "main.dex"
+            [inject.filter]
+            type = "static"
+            uid = "10123"
+
+        "#,
+        )
+        .unwrap();
+        let module = LoadedModule::load("example", &directory, false).unwrap();
+        assert_eq!(module.actions.len(), 2);
+        let java_fd = module.actions[Path::new("main.dex")].fd.as_ref().unwrap();
+        let mut contents = Vec::new();
+        File::from(java_fd.try_clone().unwrap())
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, b"dex contents");
+        let provider = ModulePolicyProvider::default();
+        assert!(provider.modules.set(vec![module]).is_ok());
+        let PolicyDecision::Allow(actions) = provider.check(&args(10123)).await else {
+            panic!("expected native and Java actions");
+        };
+        let data: Vec<ActionData> = actions
+            .iter()
+            .map(|action| action.decode_data().unwrap())
+            .collect();
+        assert!(matches!(data.as_slice(), [
+            ActionData::LoadNative { name: native },
+            ActionData::LoadJava { name: java },
+        ] if native == "example::main.so" && java == "example::main.dex"));
+        let mut other = args(10123);
+        other.nice_name = Some("com.unmatched".into());
+        other.uid = Uid::from_raw(10124);
+        assert!(matches!(provider.check(&other).await, PolicyDecision::Deny));
     }
 
     #[cfg(feature = "zygisk")]
@@ -359,7 +440,7 @@ mod tests {
         .unwrap();
         let disabled = LoadedModule::load("example", &directory, false).unwrap();
         assert!(disabled.zygisk_action.is_none());
-        assert_eq!(disabled.libraries.len(), 1);
+        assert_eq!(disabled.actions.len(), 1);
         assert!(LoadedModule::load("example", &directory, true).is_err());
         std::fs::write(directory.join("zygisk/arm64-v8a.so"), b"zygisk").unwrap();
         let module = LoadedModule::load("example", &directory, true).unwrap();
@@ -377,7 +458,7 @@ mod tests {
         };
         assert_eq!(actions.len(), 1);
         assert!(actions[0].fd.is_some());
-        let data: ActionData = wincode::deserialize(&actions[0].data).unwrap();
+        let data: ActionData = actions[0].decode_data().unwrap();
         assert!(matches!(data, ActionData::LoadZygisk { name } if name == "example"));
         assert!(matches!(
             provider.check(&args(10123)).await,
@@ -388,14 +469,21 @@ mod tests {
 
     fn provider(input: &str) -> ModulePolicyProvider {
         let manifest = ModuleManifest::parse(input).unwrap();
-        let libraries = manifest
+        let actions = manifest
             .rules
             .iter()
-            .map(|rule| {
-                (
-                    rule.library().clone(),
-                    Arc::new(File::open("/dev/null").unwrap().into()),
-                )
+            .filter_map(|rule| {
+                let InjectionRule::Zygote { library, kind, .. } = rule else {
+                    return None;
+                };
+                Some((
+                    library.clone(),
+                    kind.action(
+                        &format!("example::{}", library.display()),
+                        Arc::new(File::open("/dev/null").unwrap().into()),
+                    )
+                    .unwrap(),
+                ))
             })
             .collect();
         let provider = ModulePolicyProvider::default();
@@ -404,13 +492,9 @@ mod tests {
                 .modules
                 .set(vec![LoadedModule {
                     manifest,
-                    libraries,
+                    actions,
                     #[cfg(feature = "zygisk")]
                     zygisk_action: None,
-                    data: wincode::serialize(&ActionData::LoadNative {
-                        name: "example".into()
-                    })
-                    .unwrap(),
                 }])
                 .is_ok()
         );
@@ -513,7 +597,7 @@ mod tests {
         for (action, path) in actions.iter().zip(["allowed.so", "denied.so"]) {
             assert!(Arc::ptr_eq(
                 action.fd.as_ref().unwrap(),
-                &module.libraries[Path::new(path)]
+                module.actions[Path::new(path)].fd.as_ref().unwrap()
             ));
         }
     }
@@ -567,10 +651,12 @@ mod tests {
         for (action, path) in actions.iter().zip(["first.so", "second.so"]) {
             assert!(Arc::ptr_eq(
                 action.fd.as_ref().unwrap(),
-                &module.libraries[Path::new(path)]
+                module.actions[Path::new(path)].fd.as_ref().unwrap()
             ));
-            let data: ActionData = wincode::deserialize(&action.data).unwrap();
-            assert!(matches!(data, ActionData::LoadNative { name } if name == "example"));
+            let data: ActionData = action.decode_data().unwrap();
+            assert!(
+                matches!(data, ActionData::LoadNative { name } if name == format!("example::{path}"))
+            );
         }
     }
 }

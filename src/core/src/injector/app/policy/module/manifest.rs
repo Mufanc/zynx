@@ -1,5 +1,7 @@
 use super::numeric_set::NumericSet;
-use super::rule::{InitConditions, InjectionRule, ModuleManifest, ZygoteConditions, ZygoteFilter};
+use super::rule::{
+    InitConditions, InjectionRule, LibraryKind, ModuleManifest, ZygoteConditions, ZygoteFilter,
+};
 use crate::injector::app::policy::filter::ExternalFilter;
 use anyhow::ensure;
 use regex_lite::Regex;
@@ -20,6 +22,8 @@ struct ManifestConfig {
 enum InjectionRuleConfig {
     Zygote {
         library: PathBuf,
+        #[serde(default, rename = "type")]
+        kind: LibraryKind,
         filter: ZygoteFilterConfig,
     },
     Init {
@@ -168,8 +172,13 @@ impl InjectionRuleConfig {
         };
 
         match self {
-            Self::Zygote { library, filter } => InjectionRule::Zygote {
+            Self::Zygote {
+                library,
+                kind,
+                filter,
+            } => InjectionRule::Zygote {
                 library: normalize(library),
+                kind,
                 filter: filter.into_filter(),
             },
             Self::Init { library, filter } => InjectionRule::Init {
@@ -382,6 +391,32 @@ mod tests {
                 .check(&process(0))
                 .await
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_library_types_and_validates_init_loading() {
+        let text = "manifest_version = 2\n[[inject]]\nsource = 'zygote'\nlibrary = 'main.dex'\n[inject.filter]\ntype = 'static'\nuid = '10123'";
+        for (field, expected) in [
+            ("", LibraryKind::Native),
+            ("type = 'native'\n", LibraryKind::Native),
+            ("type = 'java'\n", LibraryKind::Java),
+        ] {
+            let input = text.replace("library =", &format!("{field}library ="));
+            let manifest = ModuleManifest::parse(&input).unwrap();
+            assert!(
+                matches!(manifest.rules[0], InjectionRule::Zygote { kind, .. } if kind == expected)
+            );
+        }
+        let init = "manifest_version = 2\n[[inject]]\nsource = 'init'\nlibrary = 'main.so'\n[inject.filter]\ntype = 'static'\nname = 'service'";
+        ModuleManifest::parse(init).unwrap();
+        for kind in ["native", "java"] {
+            let input = init.replace("library =", &format!("type = '{kind}'\nlibrary ="));
+            assert!(toml::from_str::<ManifestConfig>(&input).is_err());
+        }
+        assert!(
+            ModuleManifest::parse(&text.replace("library =", "type = 'unknown'\nlibrary ="))
+                .is_err()
         );
     }
 

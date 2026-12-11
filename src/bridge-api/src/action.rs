@@ -14,4 +14,8 @@ impl<F> Action<F> {
             data: wincode::serialize(&data)?,
         })
     }
+
+    pub fn decode_data(&self) -> anyhow::Result<ActionData> {
+        Ok(wincode::deserialize(&self.data)?)
+    }
 }
